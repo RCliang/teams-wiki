@@ -9,28 +9,27 @@ from pathlib import Path
 
 from teams_wiki.config import load_config
 from teams_wiki.errors import WikiError
+from teams_wiki.feishu import HttpFeishuClient
 from teams_wiki.pipeline import compile_wiki
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, client=None) -> int:
     parser = argparse.ArgumentParser(
         prog="wiki-compile",
         description=(
-            "Compile a team wiki. The stages are fixed; the config chooses "
-            "source directories, extraction, and the graph."
+            "Compile a team wiki from Feishu drive folders. "
+            "The stages are fixed: discover nested folders, extract docx "
+            "cloud docs, and link those docs."
         ),
     )
     parser.add_argument("--config", required=True, help="Path to a .toml or .json wiki config")
-    parser.add_argument(
-        "--root",
-        default=".",
-        help="Workspace root that source paths are relative to (default: .)",
-    )
     parser.add_argument("--out", required=True, help="Path to write the compile JSON")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
-        result = compile_wiki(config, args.root)
+        if client is None:
+            client = HttpFeishuClient.from_env()
+        result = compile_wiki(config, client)
     except WikiError as exc:
         print(str(exc), file=sys.stderr)
         return 2

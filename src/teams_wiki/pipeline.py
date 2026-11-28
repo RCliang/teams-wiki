@@ -1,16 +1,15 @@
 """Fixed compile entry point.
 
-discover sources → extract selected content → build the graph.
+discover Feishu folders → extract docx title and body blocks → link docs.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
-from teams_wiki.config import ConfigError, WikiConfig
-from teams_wiki.discover import discover_sources, document_id
-from teams_wiki.extract import extract_text
+from teams_wiki.config import WikiConfig
+from teams_wiki.discover import discover_folders
+from teams_wiki.extract import extract_document
 from teams_wiki.graph import build_graph
 
 
@@ -28,40 +27,22 @@ class CompileResult:
         }
 
 
-def compile_wiki(config: WikiConfig, root: Path | str) -> CompileResult:
-    """Run the fixed pipeline against ``root`` using ``config``."""
+def compile_wiki(config: WikiConfig, client) -> CompileResult:
+    """Compile ``config.folders`` with a Feishu client."""
 
-    workspace = Path(root).resolve()
-    if not workspace.is_dir():
-        raise ConfigError([f"workspace root {workspace} is not a directory"])
-
-    files, warnings = discover_sources(config.sources, workspace)
+    found, warnings = discover_folders(config.folders, client)
     documents: list[dict] = []
-    seen_ids: set[str] = set()
-    for source_file in files:
-        try:
-            text = source_file.absolute.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            warnings.append(f"skipped {source_file.path}: not valid UTF-8")
-            continue
-        extracted, extract_warnings = extract_text(
-            source_file.path, text, config.extraction.select
-        )
-        warnings.extend(extract_warnings)
-        doc_id = document_id(source_file.path)
-        if doc_id in seen_ids:
-            warnings.append(f"duplicate page id {doc_id!r} from {source_file.path}; skipped")
-            continue
-        seen_ids.add(doc_id)
+    for doc in found:
         documents.append(
             {
-                "id": doc_id,
-                "source": source_file.source,
-                "path": source_file.path,
-                "extracted": extracted,
+                "id": doc.token,
+                "name": doc.name,
+                "url": doc.url,
+                "folder": doc.folder,
+                "parent_token": doc.parent_token,
+                "extracted": extract_document(doc, client),
             }
         )
-
-    graph, graph_warnings = build_graph(documents, config.graph)
+    graph, graph_warnings = build_graph(documents)
     warnings.extend(graph_warnings)
     return CompileResult(documents=documents, graph=graph, warnings=warnings)

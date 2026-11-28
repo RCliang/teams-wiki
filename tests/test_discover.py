@@ -1,97 +1,81 @@
-import pytest
-
-from teams_wiki.config import ConfigError, parse_config
-from teams_wiki.discover import discover_sources
-from tests.helpers import write_tree
+from teams_wiki.discover import discover_folders
 
 
-def test_include_and_exclude_are_relative_to_each_source(tmp_path):
-    write_tree(
-        tmp_path,
+class Listing:
+    def __init__(self, folders):
+        self.folders = folders
+        self.listed: list[str] = []
+
+    def list_folder_files(self, folder_token):
+        self.listed.append(folder_token)
+        return self.folders[folder_token]
+
+
+def test_walks_nested_folders_and_keeps_docx_only():
+    client = Listing(
         {
-            "docs/index.md": "# Index\n",
-            "docs/nested/page.md": "# Page\n",
-            "docs/drafts/secret.md": "# Secret\n",
-            "docs/drafts.md": "# Not a directory\n",
-            "docs/_private.md": "# Private\n",
-            "docs/ignore.txt": "nope\n",
-            "notes/scratch.md": "# Scratch\n",
-            "notes/sub/hidden.md": "# Hidden\n",
-        },
-    )
-    config = parse_config(
-        {
-            "sources": [
+            "fldRoot": [
+                {"token": "shtSheet", "name": "Sheet", "type": "sheet", "url": "https://feishu.cn/sheets/shtSheet"},
+                {"token": "fldChild", "name": "Nested", "type": "folder", "url": "https://feishu.cn/drive/folder/fldChild"},
                 {
-                    "path": "docs",
-                    "include": ["**/*.md"],
-                    "exclude": ["drafts/**", "**/_*.md"],
+                    "token": "doxDirect",
+                    "name": "Direct",
+                    "type": "docx",
+                    "url": "https://feishu.cn/docx/doxDirect",
+                    "parent_token": "fldRoot",
                 },
-                {"path": "notes", "include": ["*.md"]},
-            ]
+                {"token": "docOld", "name": "Old", "type": "doc", "url": "https://feishu.cn/docs/docOld"},
+                {
+                    "token": "nodShortcut",
+                    "name": "Shortcut doc",
+                    "type": "shortcut",
+                    "url": "https://feishu.cn/docx/doxViaShortcut",
+                    "shortcut_info": {"target_type": "docx", "target_token": "doxViaShortcut"},
+                },
+                {
+                    "token": "nodFolder",
+                    "name": "Elsewhere",
+                    "type": "shortcut",
+                    "shortcut_info": {"target_type": "folder", "target_token": "fldElsewhere"},
+                },
+            ],
+            "fldChild": [
+                {
+                    "token": "doxNested",
+                    "name": "Nested doc",
+                    "type": "docx",
+                    "url": "https://feishu.cn/docx/doxNested",
+                    "parent_token": "fldChild",
+                }
+            ],
+            "fldElsewhere": [
+                {"token": "doxHidden", "name": "Hidden", "type": "docx", "url": "https://feishu.cn/docx/doxHidden"}
+            ],
         }
     )
 
-    found, warnings = discover_sources(config.sources, tmp_path)
+    found, warnings = discover_folders(("fldRoot",), client)
 
-    assert warnings == []
-    assert [item.path for item in found] == [
-        "docs/drafts.md",
-        "docs/index.md",
-        "docs/nested/page.md",
-        "notes/scratch.md",
+    assert [doc.token for doc in found] == ["doxDirect", "doxNested", "doxViaShortcut"]
+    assert found[1].folder == "fldRoot"
+    assert found[1].parent_token == "fldChild"
+    assert client.listed == ["fldRoot", "fldChild"]
+    assert "fldElsewhere" not in client.listed
+    assert warnings == [
+        "skipped old doc docOld under fldRoot; only docx cloud docs are extracted",
+        "skipped shortcut folder 'Elsewhere' under fldRoot; folder shortcuts are not followed",
     ]
-    assert [item.source for item in found] == ["docs", "docs", "docs", "notes"]
 
 
-def test_overlapping_sources_keep_the_first_match(tmp_path):
-    write_tree(tmp_path, {"docs/index.md": "# Index\n"})
-    config = parse_config(
+def test_duplicate_docx_keeps_the_first_folder():
+    client = Listing(
         {
-            "sources": [
-                {"path": ".", "include": ["docs/**/*.md"], "exclude": []},
-                {"path": "docs", "include": ["**/*.md"], "exclude": []},
-            ]
+            "fldA": [{"token": "doxShared", "name": "Shared", "type": "docx", "url": "https://feishu.cn/docx/doxShared"}],
+            "fldB": [{"token": "doxShared", "name": "Shared again", "type": "docx", "url": "https://feishu.cn/docx/doxShared"}],
         }
     )
 
-    found, warnings = discover_sources(config.sources, tmp_path)
+    found, warnings = discover_folders(("fldA", "fldB"), client)
 
-    assert [item.path for item in found] == ["docs/index.md"]
-    assert found[0].source == "."
-    assert warnings == ["skipped duplicate docs/index.md from source docs"]
-
-
-def test_skips_vcs_dirs_symlinked_dirs_and_files_outside_the_workspace(tmp_path):
-    workspace = tmp_path / "wiki"
-    write_tree(
-        workspace,
-        {
-            "docs/ok.md": "# OK\n",
-            ".git/secret.md": "# Secret\n",
-        },
-    )
-    outside = tmp_path / "outside.md"
-    outside.write_text("# Out\n", encoding="utf-8")
-    (workspace / "docs" / "linked.md").symlink_to(outside)
-    real = tmp_path / "real"
-    real.mkdir()
-    (real / "hidden.md").write_text("# Hidden\n", encoding="utf-8")
-    (workspace / "docs" / "alias").symlink_to(real, target_is_directory=True)
-    config = parse_config({"sources": [{"path": ".", "include": ["**/*.md"], "exclude": []}]})
-
-    found, warnings = discover_sources(config.sources, workspace)
-
-    assert [item.path for item in found] == ["docs/ok.md"]
-    assert warnings == ["skipped docs/linked.md: resolves outside the workspace root"]
-
-
-def test_missing_source_directory_is_a_config_error(tmp_path):
-    config = parse_config({"sources": [{"path": "missing"}, {"path": "also-missing"}]})
-
-    with pytest.raises(ConfigError) as raised:
-        discover_sources(config.sources, tmp_path)
-
-    message = str(raised.value)
-    assert "source path 'missing' is not a directory" in message
-    assert "source path 'also-missing' is not a directory" in message
+    assert [(doc.token, doc.folder, doc.name) for doc in found] == [("doxShared", "fldA", "Shared")]
+    assert warnings == ["skipped duplicate docx doxShared from folder fldB"]

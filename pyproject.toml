@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "teams-wiki"
 version = "0.1.0"
-description = "Fixed wiki compile pipeline. The team configures sources, extraction, and the graph."
+description = "Fixed wiki compile pipeline for Feishu drive folders and docx cloud docs."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

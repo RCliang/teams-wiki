@@ -1,131 +1,111 @@
-"""Find the files the team chose to compile.
+"""Find docx cloud docs under configured Feishu drive folders.
 
-Source paths are relative to the workspace root. Include and exclude
-globs are relative to each source directory.
+``GET /open-apis/drive/v1/files`` lists one folder level. Nested folders
+are walked by calling it again. Wiki spaces are not a folder type here
+and are not requested. Only ``docx`` files are compiled.
 """
 
 from __future__ import annotations
 
-import os
-import re
 from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
 
-from teams_wiki.config import ConfigError, SourceDirectory
-
-SKIP_DIRECTORIES = frozenset({".git", ".hg", ".svn"})
+DOCX = "docx"
+FOLDER = "folder"
+OLD_DOC = "doc"
+SHORTCUT = "shortcut"
 
 
 @dataclass(frozen=True, slots=True)
-class SourceFile:
-    source: str
-    path: str
-    absolute: Path
+class CloudDoc:
+    token: str
+    name: str
+    url: str
+    folder: str
+    parent_token: str
 
 
-def document_id(relative_path: str) -> str:
-    """Page id for a workspace-relative path. Drops a trailing ``.md`` or ``.mdx``."""
+def discover_folders(folders: tuple[str, ...], client) -> tuple[list[CloudDoc], list[str]]:
+    """Return docx files under ``folders``, including nested drive folders."""
 
-    lowered = relative_path.lower()
-    for suffix in (".mdx", ".md"):
-        if lowered.endswith(suffix):
-            return relative_path[: -len(suffix)]
-    return relative_path
-
-
-def discover_sources(
-    sources: tuple[SourceDirectory, ...],
-    root: Path,
-) -> tuple[list[SourceFile], list[str]]:
-    """Return matching files in path order, or raise ``ConfigError``."""
-
-    workspace = root.resolve()
-    problems: list[str] = []
-    located: list[tuple[SourceDirectory, Path]] = []
-    for source in sources:
-        directory = (workspace / source.path).resolve()
-        if not directory.is_relative_to(workspace):
-            problems.append(f"source path {source.path!r} is outside the workspace root")
-            continue
-        if not directory.is_dir():
-            problems.append(f"source path {source.path!r} is not a directory")
-            continue
-        located.append((source, directory))
-    if problems:
-        raise ConfigError(problems)
-
-    found: list[SourceFile] = []
+    docs: dict[str, CloudDoc] = {}
     warnings: list[str] = []
-    seen: set[str] = set()
-    for source, directory in located:
-        for absolute in _walk_files(directory):
-            relative_to_source = absolute.relative_to(directory).as_posix()
-            if not _selected(relative_to_source, source.include, source.exclude):
-                continue
-            workspace_relative = absolute.relative_to(workspace).as_posix()
-            resolved = absolute.resolve()
-            if not resolved.is_relative_to(workspace):
-                warnings.append(
-                    f"skipped {workspace_relative}: resolves outside the workspace root"
-                )
-                continue
-            if workspace_relative in seen:
-                warnings.append(
-                    f"skipped duplicate {workspace_relative} from source {source.path}"
-                )
-                continue
-            seen.add(workspace_relative)
-            found.append(
-                SourceFile(source=source.path, path=workspace_relative, absolute=absolute)
-            )
-    found.sort(key=lambda item: item.path)
-    return found, warnings
-
-
-def _walk_files(directory: Path):
-    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
-        current = Path(dirpath)
-        dirnames[:] = sorted(
-            name
-            for name in dirnames
-            if name not in SKIP_DIRECTORIES and not (current / name).is_symlink()
+    seen_folders: set[str] = set()
+    queue: list[tuple[str, str]] = [(token, token) for token in folders]
+    while queue:
+        folder_token, root = queue.pop(0)
+        if folder_token in seen_folders:
+            continue
+        seen_folders.add(folder_token)
+        files = client.list_folder_files(folder_token)
+        ordered = sorted(
+            (item for item in files if isinstance(item, dict)),
+            key=lambda item: str(item.get("token") or ""),
         )
-        for name in sorted(filenames):
-            path = current / name
-            if path.is_file():
-                yield path
+        for item in ordered:
+            _consider(item, root, folder_token, docs, queue, warnings)
+    return [docs[token] for token in sorted(docs)], warnings
 
 
-def _selected(relative: str, include: tuple[str, ...], exclude: tuple[str, ...]) -> bool:
-    if not any(_glob_match(relative, pattern) for pattern in include):
-        return False
-    return not any(_glob_match(relative, pattern) for pattern in exclude)
+def _consider(
+    item: dict,
+    root: str,
+    parent: str,
+    docs: dict[str, CloudDoc],
+    queue: list[tuple[str, str]],
+    warnings: list[str],
+) -> None:
+    file_type = item.get("type")
+    token = item.get("token")
+    if file_type == FOLDER and isinstance(token, str) and token:
+        queue.append((token, root))
+        return
+    if file_type == DOCX and isinstance(token, str) and token:
+        _add_doc(token, item, root, parent, docs, warnings)
+        return
+    if file_type == OLD_DOC and isinstance(token, str) and token:
+        warnings.append(
+            f"skipped old doc {token} under {parent}; only docx cloud docs are extracted"
+        )
+        return
+    if file_type != SHORTCUT:
+        return
+    info = item.get("shortcut_info")
+    if not isinstance(info, dict):
+        return
+    target_type = info.get("target_type")
+    target = info.get("target_token")
+    if target_type == DOCX and isinstance(target, str) and target:
+        _add_doc(target, item, root, parent, docs, warnings)
+        return
+    if target_type == OLD_DOC and isinstance(target, str) and target:
+        warnings.append(
+            f"skipped old doc {target} under {parent}; only docx cloud docs are extracted"
+        )
+        return
+    if target_type == FOLDER:
+        label = item.get("name") if isinstance(item.get("name"), str) else token
+        warnings.append(
+            f"skipped shortcut folder {label!r} under {parent}; folder shortcuts are not followed"
+        )
 
 
-def _glob_match(relative: str, pattern: str) -> bool:
-    return _compile_glob(pattern).fullmatch(relative) is not None
-
-
-@lru_cache(maxsize=256)
-def _compile_glob(pattern: str) -> re.Pattern[str]:
-    parts: list[str] = []
-    index = 0
-    while index < len(pattern):
-        if pattern.startswith("**/", index):
-            parts.append("(?:.*/)?")
-            index += 3
-            continue
-        if pattern.startswith("**", index):
-            parts.append(".*")
-            index += 2
-            continue
-        char = pattern[index]
-        if char == "*":
-            parts.append("[^/]*")
-        elif char == "?":
-            parts.append("[^/]")
-        else:
-            parts.append(re.escape(char))
-        index += 1
-    return re.compile("^" + "".join(parts) + "$")
+def _add_doc(
+    token: str,
+    item: dict,
+    root: str,
+    parent: str,
+    docs: dict[str, CloudDoc],
+    warnings: list[str],
+) -> None:
+    if token in docs:
+        warnings.append(f"skipped duplicate docx {token} from folder {root}")
+        return
+    name = item.get("name") if isinstance(item.get("name"), str) else token
+    url = item.get("url") if isinstance(item.get("url"), str) else ""
+    docs[token] = CloudDoc(
+        token=token,
+        name=name,
+        url=url,
+        folder=root,
+        parent_token=parent,
+    )
