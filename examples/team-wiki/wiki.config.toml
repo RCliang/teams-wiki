@@ -1,0 +1,35 @@
+# Source paths are relative to the workspace root.
+# Include and exclude globs are relative to each source directory.
+
+[[sources]]
+path = "docs"
+include = ["**/*.md", "**/*.mdx"]
+exclude = ["drafts/**"]
+
+[[sources]]
+path = "notes"
+include = ["**/*.md"]
+exclude = []
+
+[extraction]
+# Closed set: title, frontmatter, headings, wikilinks, markdown_links, tags, code.
+# A kind that is not selected is omitted, and the graph cannot see it.
+select = [
+  "title",
+  "frontmatter",
+  "headings",
+  "wikilinks",
+  "markdown_links",
+  "tags",
+  "code",
+]
+
+[graph]
+link_edges = true
+link_kinds = ["wikilinks", "markdown_links"]
+# stub keeps a placeholder page when a link does not resolve.
+# ignore drops that edge.
+unresolved_links = "stub"
+tag_nodes = true
+heading_nodes = true
+directory_nodes = true
