@@ -1,0 +1,4 @@
+# Feishu drive folder tokens, from the folder URL.
+# Nested drive folders are included. Wiki spaces are not.
+# Replace the placeholder before compiling.
+folders = ["fldcnReplaceWithFolderToken"]
